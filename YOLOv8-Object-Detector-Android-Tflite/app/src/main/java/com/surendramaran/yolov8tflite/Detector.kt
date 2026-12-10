@@ -3,6 +3,7 @@ package com.surendramaran.yolov8tflite
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.util.Log
 import com.surendramaran.yolov8tflite.MetaData.extractNamesFromLabelFile
 import com.surendramaran.yolov8tflite.MetaData.extractNamesFromMetadata
 import org.tensorflow.lite.DataType
@@ -15,6 +16,8 @@ import org.tensorflow.lite.support.common.ops.NormalizeOp
 import org.tensorflow.lite.support.image.ImageProcessor
 import org.tensorflow.lite.support.image.TensorImage
 import org.tensorflow.lite.support.tensorbuffer.TensorBuffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class Detector(
     private val context: Context,
@@ -31,6 +34,11 @@ class Detector(
     private var tensorHeight = 0
     private var numChannel = 0
     private var numElements = 0
+
+    private var channelsFirst = false
+
+    private var runCount = 0
+    private var runSumMs = 0.0
 
     private val imageProcessor = ImageProcessor.Builder()
         .add(NormalizeOp(INPUT_MEAN, INPUT_STANDARD_DEVIATION))
@@ -69,10 +77,10 @@ class Detector(
             tensorWidth = inputShape[1]
             tensorHeight = inputShape[2]
 
-            // If in case input shape is in format of [1, 3, ..., ...]
             if (inputShape[1] == 3) {
                 tensorWidth = inputShape[2]
                 tensorHeight = inputShape[3]
+                channelsFirst = true
             }
         }
 
@@ -92,6 +100,9 @@ class Detector(
 
         val model = FileUtil.loadMappedFile(context, modelPath)
         interpreter = Interpreter(model, options)
+
+        runCount = 0
+        runSumMs = 0.0
     }
 
     fun close() {
@@ -108,20 +119,28 @@ class Detector(
 
         var inferenceTime = SystemClock.uptimeMillis()
 
-
-
         val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
 
-        val tensorImage = TensorImage(INPUT_IMAGE_TYPE)
-        tensorImage.load(resizedBitmap)
-        val processedImage = imageProcessor.process(tensorImage)
-        val imageBuffer = processedImage.buffer
-
-        println("numChannel: $numChannel")
-        println("numElements: $numElements")
+        val imageBuffer: ByteBuffer = if (channelsFirst) {
+            bitmapToChw(resizedBitmap)
+        } else {
+            val tensorImage = TensorImage(INPUT_IMAGE_TYPE)
+            tensorImage.load(resizedBitmap)
+            imageProcessor.process(tensorImage).buffer
+        }
 
         val output = TensorBuffer.createFixedSize(intArrayOf(1, numChannel, numElements), OUTPUT_IMAGE_TYPE)
+
+        val t0 = SystemClock.elapsedRealtimeNanos()
         interpreter.run(imageBuffer, output.buffer)
+        val modelMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1e6
+        runCount++
+        runSumMs += modelMs
+        Log.d(
+            "Profiling",
+            "interpreter.run: %.2f ms, среднее за %d кадров: %.2f ms"
+                .format(modelMs, runCount, runSumMs / runCount)
+        )
 
         val bestBoxes = bestBox(output.floatArray)
         inferenceTime = SystemClock.uptimeMillis() - inferenceTime
@@ -132,6 +151,27 @@ class Detector(
         }
 
         detectorListener.onDetect(bestBoxes, inferenceTime)
+    }
+
+    private fun bitmapToChw(bitmap: Bitmap): ByteBuffer {
+        val w = bitmap.width
+        val h = bitmap.height
+        val size = w * h
+        val pixels = IntArray(size)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val data = FloatArray(3 * size)
+        for (i in 0 until size) {
+            val p = pixels[i]
+            data[i] = ((p shr 16) and 0xFF) / 255f            // R
+            data[size + i] = ((p shr 8) and 0xFF) / 255f      // G
+            data[2 * size + i] = (p and 0xFF) / 255f          // B
+        }
+
+        val buffer = ByteBuffer.allocateDirect(4 * data.size).order(ByteOrder.nativeOrder())
+        buffer.asFloatBuffer().put(data)
+        buffer.rewind()
+        return buffer
     }
 
     private fun bestBox(array: FloatArray) : List<BoundingBox>? {
@@ -158,14 +198,11 @@ class Detector(
                 val cy = array[c + numElements] // 1
                 val w = array[c + numElements * 2]
                 val h = array[c + numElements * 3]
-                val x1 = cx - (w/2F)
-                val y1 = cy - (h/2F)
-                val x2 = cx + (w/2F)
-                val y2 = cy + (h/2F)
-                if (x1 < 0F || x1 > 1F) continue
-                if (y1 < 0F || y1 > 1F) continue
-                if (x2 < 0F || x2 > 1F) continue
-                if (y2 < 0F || y2 > 1F) continue
+
+                val x1 = (cx - w / 2F).coerceIn(0F, 1F)
+                val y1 = (cy - h / 2F).coerceIn(0F, 1F)
+                val x2 = (cx + w / 2F).coerceIn(0F, 1F)
+                val y2 = (cy + h / 2F).coerceIn(0F, 1F)
 
                 boundingBoxes.add(
                     BoundingBox(
@@ -210,9 +247,10 @@ class Detector(
         val x2 = minOf(box1.x2, box2.x2)
         val y2 = minOf(box1.y2, box2.y2)
         val intersectionArea = maxOf(0F, x2 - x1) * maxOf(0F, y2 - y1)
-        val box1Area = box1.w * box1.h
-        val box2Area = box2.w * box2.h
-        return intersectionArea / (box1Area + box2Area - intersectionArea)
+        val box1Area = (box1.x2 - box1.x1) * (box1.y2 - box1.y1)
+        val box2Area = (box2.x2 - box2.x1) * (box2.y2 - box2.y1)
+        val union = box1Area + box2Area - intersectionArea
+        return if (union <= 0F) 0F else intersectionArea / union
     }
 
     interface DetectorListener {

@@ -1,0 +1,3 @@
+[submodule "training/ultralytics"]
+	path = training/ultralytics
+	url = https://github.com/ultralytics/ultralytics.git
